@@ -60,7 +60,7 @@ describe("AgentForge application shell", () => {
 
     fireEvent.click(screen.getAllByRole("link", { name: /settings/i })[0]);
 
-    expect(screen.getByText(/appearance and account placeholders for the frontend shell/i)).toBeInTheDocument();
+    expect(screen.getByText(/manage workspace usage, provider access, and appearance/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/theme selection/i)).toBeInTheDocument();
   });
 

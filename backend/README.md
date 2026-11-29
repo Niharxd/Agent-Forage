@@ -305,6 +305,35 @@ The API listens at `http://127.0.0.1:8000`. Configure secrets only in local
 environment variables or an untracked `.env`; never commit credentials or
 include them in logs.
 
+### Day 9 usage and credential configuration
+
+The `b7e91ac4206f` Alembic migration adds durable execution usage and encrypted
+workspace provider credentials. Apply it only to the intended development or
+test database using the migration instructions above; do not run it against a
+production database as part of this milestone.
+
+Usage defaults are configurable through `USAGE_USER_EXECUTION_LIMIT` (100 per
+rolling 30 days), `USAGE_WORKSPACE_EXECUTION_LIMIT` (1,000),
+`USAGE_USER_CONCURRENCY_LIMIT` (2), and
+`USAGE_WORKSPACE_CONCURRENCY_LIMIT` (10). Execution creation accepts an
+optional `Idempotency-Key` header; clients must reuse the same key for retries.
+See `docs/ARCHITECTURE.md` for the accounting and crash-recovery limitations.
+
+To enable workspace OpenAI credentials, provide
+`CREDENTIAL_ENCRYPTION_KEY` as base64url-encoded 32 random bytes. Generate a
+key with:
+
+```powershell
+python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+```
+
+Keep this key outside source control and separate from the database. Changing
+or losing it makes existing ciphertext undecryptable; there is no online key
+rotation support. Do not reuse `SESSION_SIGNING_SECRET` or `API_ACCESS_TOKEN`.
+Provider credentials are managed through `/api/v1/provider-credentials`; only
+the `openai` provider is currently supported. Request/response shapes and
+workspace-role permissions are documented in `docs/ARCHITECTURE.md`.
+
 ## Agent contracts (Day 6)
 
 Provider-neutral Pydantic contracts live in

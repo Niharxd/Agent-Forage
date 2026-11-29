@@ -14,7 +14,13 @@ from agentforge.api.schemas import (
     WorkflowResponse,
 )
 from agentforge.api.services.executions import ExecutionRepository
-from agentforge.domain.models import Workflow, WorkflowExecution, Workspace
+from agentforge.config.settings import Settings
+from agentforge.domain.models import (
+    Workflow,
+    WorkflowExecution,
+    WorkflowPreparationRequest,
+    Workspace,
+)
 from agentforge.domain.workflows.models import WorkflowDefinition, WorkflowExecutionSnapshot
 
 
@@ -76,6 +82,10 @@ def create_planned_workflow_execution(
     original_task: str,
     workspace_id: UUID | None = None,
     user_id: UUID | None = None,
+    usage_settings: Settings | None = None,
+    usage_provider: str | None = None,
+    usage_user_id: UUID | None = None,
+    preparation_request: WorkflowPreparationRequest | None = None,
 ) -> WorkflowResponse:
     """Persist a planner-created workflow and its initial execution atomically."""
     if workspace_id is None or user_id is None:
@@ -112,6 +122,10 @@ def create_planned_workflow_execution(
         workspace_id=workspace_id,
         created_by_user_id=user_id,
         actor_user_id=user_id,
+        usage_settings=usage_settings,
+        usage_provider=usage_provider,
+        usage_user_id=usage_user_id,
+        preparation_request=preparation_request,
     )
     execution_count, last_execution_at = _workflow_execution_summary(session, record)
     return workflow_response(

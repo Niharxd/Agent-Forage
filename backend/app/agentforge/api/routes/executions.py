@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from agentforge.api.dependencies import (
@@ -13,6 +13,7 @@ from agentforge.api.dependencies import (
     get_workflow_orchestrator,
     require_approval_access,
     require_workflow_access,
+    require_workflow_management_access,
 )
 from agentforge.api.responses import execution_response
 from agentforge.api.schemas import (
@@ -28,6 +29,14 @@ from agentforge.api.services.executions import (
     ExecutionPersistenceError,
     ExecutionRepository,
 )
+from agentforge.api.services.usage import (
+    DuplicateExecutionRequest,
+    UsageLimitExceeded,
+    finish_execution,
+    idempotency_hash,
+    recover_expired_execution,
+    reserve_start,
+)
 from agentforge.api.services.workflows import get_workflow
 from agentforge.database.dependencies import get_db_session
 from agentforge.domain.workflows.models import WorkflowStatus
@@ -42,16 +51,49 @@ from agentforge.workflow.orchestrator import WorkflowOrchestrator
 router = APIRouter(tags=["executions"])
 
 
+@router.post("/executions/{execution_id}/recover-expired")
+def recover_execution_reservation(
+    execution_id: UUID,
+    request: Request,
+    session: Annotated[Session, Depends(get_db_session)],
+    access: Annotated[WorkflowAccess, Depends(require_workflow_management_access)],
+) -> dict[str, str]:
+    """Conservatively recover a stale lease after confirming it is not process-local active."""
+    engine: WorkflowEngine = request.app.state.workflow_engine
+    try:
+        engine.get_execution(execution_id)
+    except ExecutionNotFoundError:
+        pass
+    else:
+        raise HTTPException(status_code=409, detail="Execution is still present in this process.")
+    try:
+        state = recover_expired_execution(
+            session,
+            execution_id=execution_id,
+            workspace_id=access.workspace_id,
+            actor=f"user:{access.user_id}" if access.user_id else "operator",
+        )
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail="Execution lease has not expired.") from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Execution reservation not found.") from exc
+    return {"state": state}
+
+
 @router.post(
     "/workflows/{workflow_id}/executions",
     response_model=ExecutionResponse,
     status_code=201,
 )
 def create_execution(
+    request: Request,
     workflow_id: UUID,
     session: Annotated[Session, Depends(get_db_session)],
     engine: Annotated[WorkflowEngine, Depends(get_workflow_engine)],
     access: Annotated[WorkflowAccess, Depends(require_workflow_access)],
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", min_length=8, max_length=128)
+    ] = None,
 ) -> ExecutionResponse:
     """Create a validated pending execution; no agent or tool runs until start."""
     workflow = get_workflow(session, workflow_id, workspace_id=access.workspace_id)
@@ -64,18 +106,41 @@ def create_execution(
         )
     try:
         repository = ExecutionRepository(session)
+        key_hash = idempotency_hash(idempotency_key, workflow.id) if idempotency_key else None
         snapshot = engine.create_execution(
             workflow.workflow_definition,
-            on_update=lambda value: repository.create_execution(
+            on_update=lambda value: _persist_new_execution(
+                session,
+                repository,
                 value,
-                workflow_id=workflow.id,
-                workflow_version=workflow.version,
-                definition=workflow.workflow_definition,
-                workspace_id=access.workspace_id,
-                created_by_user_id=access.user_id,
-                actor_user_id=access.user_id,
+                workflow,
+                access,
+                request.app.state.settings,
+                key_hash,
             ),
         )
+    except DuplicateExecutionRequest as exc:
+        try:
+            previous, definition = ExecutionRepository(session).get_execution_details(
+                exc.execution_id, workspace_id=access.workspace_id
+            )
+        except ExecutionNotFoundError as missing:
+            raise HTTPException(
+                status_code=503, detail="Idempotent execution could not be loaded."
+            ) from missing
+        return execution_response(previous, definition)
+    except UsageLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": "usage_limit_reached",
+                    "message": "Execution quota reached.",
+                    "details": [{"scope": exc.scope, "limit": exc.limit}],
+                }
+            },
+            headers={"Retry-After": "60"},
+        ) from exc
     except WorkflowValidationError as exc:
         raise HTTPException(
             status_code=422,
@@ -93,9 +158,28 @@ def create_execution(
     return execution_response(snapshot)
 
 
+def _persist_new_execution(
+    session, repository, snapshot, workflow, access, settings, key_hash: str | None
+) -> None:
+    repository.create_execution(
+        snapshot,
+        workflow_id=workflow.id,
+        workflow_version=workflow.version,
+        definition=workflow.workflow_definition,
+        workspace_id=access.workspace_id,
+        created_by_user_id=access.user_id,
+        actor_user_id=access.user_id,
+        usage_settings=settings,
+        usage_provider="mock",
+        usage_user_id=None if access.operator else access.user_id,
+        idempotency_key_hash=key_hash,
+    )
+
+
 @router.post("/executions/{execution_id}/start", response_model=ExecutionResponse)
 def start_execution(
     execution_id: UUID,
+    request: Request,
     session: Annotated[Session, Depends(get_db_session)],
     orchestrator: Annotated[WorkflowOrchestrator, Depends(get_workflow_orchestrator)],
     access: Annotated[WorkflowAccess, Depends(require_workflow_access)],
@@ -106,6 +190,28 @@ def start_execution(
         repository.get_execution(execution_id, workspace_id=access.workspace_id)
     except ExecutionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Execution not found.") from exc
+    try:
+        reserve_start(
+            session,
+            execution_id=execution_id,
+            workspace_id=access.workspace_id,
+            user_id=None if access.operator else access.user_id,
+            settings=request.app.state.settings,
+        )
+    except UsageLimitExceeded as exc:
+        status = 409 if exc.scope == "already_started" else 429
+        raise HTTPException(
+            status_code=status,
+            detail={
+                "error": {
+                    "code": "concurrency_limit_reached"
+                    if status == 429
+                    else "execution_already_started",
+                    "message": f"Execution cannot start under the current quota ({exc.scope}).",
+                }
+            },
+            headers={"Retry-After": "60"} if status == 429 else None,
+        ) from exc
     try:
         with orchestrator.engine.use_approval_repository(
             repository,
@@ -122,10 +228,15 @@ def start_execution(
     except ExecutionNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Execution not found.") from exc
     except InvalidExecutionStateError as exc:
+        finish_execution(session, execution_id, "failed")
         raise HTTPException(
             status_code=409,
             detail="Execution cannot be started from its current state.",
         ) from exc
+    except Exception:
+        finish_execution(session, execution_id, "failed")
+        raise
+    finish_execution(session, execution_id, execution.status.value)
     return execution_response(execution)
 
 
@@ -204,6 +315,7 @@ def _review_approval(
     session: Session,
     engine: WorkflowEngine,
     access: WorkflowAccess,
+    settings,
 ) -> ExecutionResponse:
     repository = ExecutionRepository(session)
     try:
@@ -226,6 +338,26 @@ def _review_approval(
             workspace_id=access.workspace_id,
         )
         raise HTTPException(status_code=409, detail="Approval has expired.")
+    if approved:
+        try:
+            reserve_start(
+                session,
+                execution_id=execution_id,
+                workspace_id=access.workspace_id,
+                user_id=None if access.operator else access.user_id,
+                settings=settings,
+            )
+        except UsageLimitExceeded as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "error": {
+                        "code": "concurrency_limit_reached",
+                        "message": f"Execution concurrency limit reached ({exc.scope}).",
+                    }
+                },
+                headers={"Retry-After": "60"},
+            ) from exc
     try:
         with engine.use_approval_repository(repository, workspace_id=access.workspace_id):
             result = engine.approve(
@@ -246,6 +378,7 @@ def _review_approval(
         raise HTTPException(status_code=409, detail="Approval is no longer pending.") from exc
     except ExecutionPersistenceError as exc:
         raise HTTPException(status_code=503, detail="Approval could not be persisted.") from exc
+    finish_execution(session, execution_id, result.status.value)
     return execution_response(result)
 
 
@@ -258,9 +391,12 @@ def approve_execution_approval(
     session: Annotated[Session, Depends(get_db_session)],
     engine: Annotated[WorkflowEngine, Depends(get_workflow_engine)],
     access: Annotated[WorkflowAccess, Depends(require_approval_access)],
+    request: Request,
 ) -> ExecutionResponse:
     """Approve a persisted pending action and resume its execution."""
-    return _review_approval(execution_id, approval_id, True, session, engine, access)
+    return _review_approval(
+        execution_id, approval_id, True, session, engine, access, request.app.state.settings
+    )
 
 
 @router.post(
@@ -272,9 +408,12 @@ def reject_execution_approval(
     session: Annotated[Session, Depends(get_db_session)],
     engine: Annotated[WorkflowEngine, Depends(get_workflow_engine)],
     access: Annotated[WorkflowAccess, Depends(require_approval_access)],
+    request: Request,
 ) -> ExecutionResponse:
     """Reject a persisted pending action and fail the waiting task safely."""
-    return _review_approval(execution_id, approval_id, False, session, engine, access)
+    return _review_approval(
+        execution_id, approval_id, False, session, engine, access, request.app.state.settings
+    )
 
 
 @router.get("/executions", response_model=ExecutionListResponse)
@@ -354,4 +493,5 @@ def cancel_execution(
             status_code=409,
             detail="Execution cannot be cancelled from its current state.",
         ) from exc
+    finish_execution(session, execution_id, snapshot.status.value)
     return execution_response(snapshot)

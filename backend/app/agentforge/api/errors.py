@@ -47,6 +47,7 @@ async def http_exception_handler(
         if isinstance(error, dict) and error.get("code") in {
             "workflow_validation_error",
             "workflow_version_conflict",
+            "idempotency_key_conflict",
         }:
             return JSONResponse(
                 status_code=exc.status_code,

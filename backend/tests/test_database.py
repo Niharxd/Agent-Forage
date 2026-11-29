@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import os
 import secrets
@@ -13,6 +14,12 @@ from agentforge.api.services.executions import (
     ExecutionAlreadyExistsError,
     ExecutionPersistenceError,
     ExecutionRepository,
+)
+from agentforge.api.services.usage import (
+    UsageLimitExceeded,
+    finish_execution,
+    recover_expired_execution,
+    reserve_start,
 )
 from agentforge.api.services.workflows import (
     create_planned_workflow_execution,
@@ -30,7 +37,9 @@ from agentforge.domain.models import (
     Base,
     ExecutionEvent,
     ExecutionStep,
+    ExecutionUsage,
     PlatformAdminAudit,
+    ProviderCredential,
     ToolExecutionRecord,
     User,
     UserSession,
@@ -3179,4 +3188,346 @@ def test_platform_admin_operations_audit_and_sensitive_field_exclusion(
                     .where(PlatformAdminAudit.target_user_id == target_id)
                 )
                 == protected_audit_count
+            )
+
+
+def test_usage_idempotency_and_provider_credential_api(migrated_database: Engine) -> None:
+    """Quota retries share one usage row and credential APIs expose safe metadata only."""
+    key_text = base64.urlsafe_b64encode(b"e" * 32).decode("ascii")
+    token = "day-nine-operator-token"
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        api_access_token=SecretStr(token),
+        cors_origins=["http://localhost:5173"],
+        credential_encryption_key=SecretStr(key_text),
+        usage_workspace_execution_limit=1,
+    )
+    application = create_app(settings)
+    owner = User(
+        email=f"quota-owner-{uuid4().hex}@example.com",
+        password_hash=None,
+        account_status="active",
+    )
+    workspace = Workspace(
+        name="Quota Test Workspace",
+        slug=f"quota-{uuid4().hex}",
+        owner=owner,
+        status="active",
+    )
+    membership = WorkspaceMembership(workspace=workspace, user=owner, role="owner")
+    with Session(migrated_database) as session:
+        session.add_all([owner, workspace, membership])
+        session.commit()
+        owner_id, workspace_id = owner.id, workspace.id
+    application.dependency_overrides[api_dependencies.require_workflow_access] = lambda: (
+        api_dependencies.WorkflowAccess(workspace_id=workspace_id, user_id=owner_id, role="owner")
+    )
+
+    def db_session_override() -> Iterator[Session]:
+        with Session(migrated_database) as session:
+            yield session
+
+    application.dependency_overrides[get_db_session] = db_session_override
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(application) as client:
+        workflow = client.post(
+            "/api/v1/workflows",
+            headers=headers,
+            json={
+                "name": f"quota-{uuid4().hex}",
+                "tasks": [{"task_id": "a", "agent_type": "analyst"}],
+            },
+        )
+        assert workflow.status_code == 201, workflow.text
+        workflow_id = workflow.json()["id"]
+        first = client.post(
+            f"/api/v1/workflows/{workflow_id}/executions",
+            headers={**headers, "Idempotency-Key": "retry-key-0001"},
+        )
+        with Session(migrated_database) as session:
+            usage_row = session.scalar(
+                select(ExecutionUsage).where(ExecutionUsage.workspace_id == workspace_id)
+            )
+            assert usage_row is not None and usage_row.idempotency_key_hash is not None
+        retried = client.post(
+            f"/api/v1/workflows/{workflow_id}/executions",
+            headers={**headers, "Idempotency-Key": "retry-key-0001"},
+        )
+        assert first.status_code == retried.status_code == 201
+        assert first.json()["execution_id"] == retried.json()["execution_id"]
+        assert (
+            client.post(f"/api/v1/workflows/{workflow_id}/executions", headers=headers).status_code
+            == 429
+        )
+
+        sentinel = "sentinel-provider-key-that-must-not-return"
+        saved = client.put(
+            "/api/v1/provider-credentials/openai",
+            headers={**headers, "Origin": "http://localhost:5173"},
+            json={"credential": sentinel},
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["configured"] is True
+        assert sentinel not in saved.text
+        listed = client.get("/api/v1/provider-credentials", headers=headers)
+        assert listed.status_code == 200
+        assert sentinel not in listed.text
+        with Session(migrated_database) as session:
+            usage_rows = session.scalar(
+                select(func.count())
+                .select_from(ExecutionUsage)
+                .where(ExecutionUsage.workspace_id == workspace_id)
+            )
+            credential = session.scalar(select(ProviderCredential))
+            assert usage_rows == 1
+            assert credential is not None
+            assert sentinel.encode() not in credential.ciphertext
+        deleted = client.delete(
+            "/api/v1/provider-credentials/openai",
+            headers={**headers, "Origin": "http://localhost:5173"},
+        )
+        assert deleted.status_code == 204
+
+
+def test_prepare_idempotency_concurrency_and_lease_recovery(migrated_database: Engine) -> None:
+    settings = Settings(_env_file=None, app_env="test")
+    application = create_app(settings)
+    owner = User(email=f"prepare-owner-{uuid4().hex}@example.com", account_status="active")
+    workspace = Workspace(
+        name="Prepare Idempotency", slug=f"prepare-{uuid4().hex}", owner=owner, status="active"
+    )
+    with Session(migrated_database) as session:
+        session.add_all(
+            [owner, workspace, WorkspaceMembership(workspace=workspace, user=owner, role="owner")]
+        )
+        session.commit()
+        owner_id, workspace_id = owner.id, workspace.id
+    application.dependency_overrides[api_dependencies.require_workflow_access] = lambda: (
+        api_dependencies.WorkflowAccess(workspace_id=workspace_id, user_id=owner_id, role="owner")
+    )
+
+    def db_session_override() -> Iterator[Session]:
+        with Session(migrated_database) as session:
+            yield session
+
+    application.dependency_overrides[get_db_session] = db_session_override
+    headers = {"Idempotency-Key": "prepare-concurrent-0001"}
+    payload = {"task_description": "Prepare one concise analysis."}
+    with TestClient(application) as client:
+
+        def prepare():
+            return client.post("/api/v1/workflows/prepare", headers=headers, json=payload)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = list(pool.map(lambda _: prepare(), range(2)))
+        assert first.status_code == second.status_code == 201, (first.text, second.text)
+        assert (
+            first.json()["execution"]["execution_id"] == second.json()["execution"]["execution_id"]
+        )
+        conflict = client.post(
+            "/api/v1/workflows/prepare",
+            headers=headers,
+            json={"task_description": "A different payload."},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "idempotency_key_conflict"
+        execution_id = UUID(first.json()["execution"]["execution_id"])
+
+    with Session(migrated_database) as session:
+        rows = session.scalar(
+            select(func.count())
+            .select_from(ExecutionUsage)
+            .where(ExecutionUsage.workspace_id == workspace_id)
+        )
+        assert rows == 1
+        lease = reserve_start(
+            session,
+            execution_id=execution_id,
+            workspace_id=workspace_id,
+            user_id=owner_id,
+            settings=settings,
+        )
+        assert lease is not None
+        usage = session.scalar(
+            select(ExecutionUsage).where(ExecutionUsage.execution_id == execution_id)
+        )
+        assert usage is not None and usage.lease_expires_at is not None
+        finish_execution(session, execution_id, "completed")
+        finish_execution(session, execution_id, "completed")
+
+    with Session(migrated_database) as session:
+        usage = session.scalar(
+            select(ExecutionUsage).where(ExecutionUsage.execution_id == execution_id)
+        )
+        assert usage is not None and usage.state == "completed" and usage.lease_id is None
+        # A second reservation demonstrates the expiry recovery path; it is explicitly failed,
+        # never reported successful, and its audit event is written once despite retries.
+        usage.state = "started"
+        usage.lease_id = uuid4()
+        usage.lease_acquired_at = datetime.now(UTC) - timedelta(minutes=5)
+        usage.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        record = session.get(WorkflowExecution, execution_id)
+        assert record is not None
+        record.status = "running"
+        record.completed_at = None
+        session.commit()
+        assert (
+            recover_expired_execution(
+                session, execution_id=execution_id, workspace_id=workspace_id, actor="test"
+            )
+            == "failed"
+        )
+        assert (
+            recover_expired_execution(
+                session, execution_id=execution_id, workspace_id=workspace_id, actor="test"
+            )
+            == "failed"
+        )
+        assert record.status == "failed"
+        event_count = session.scalar(
+            select(func.count())
+            .select_from(ExecutionEvent)
+            .where(
+                ExecutionEvent.execution_id == execution_id,
+                ExecutionEvent.event_type == "execution_lease_recovered",
+            )
+        )
+        assert event_count == 1
+
+
+def test_execution_terminal_and_approval_usage_transitions_are_idempotent(
+    migrated_database: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = User(email=f"lifecycle-{uuid4().hex}@example.com", account_status="active")
+    workspace = Workspace(
+        name="Lifecycle", slug=f"lifecycle-{uuid4().hex}", owner=owner, status="active"
+    )
+    workflow = Workflow(
+        name="lifecycle",
+        workflow_definition={},
+        version=1,
+        workspace=workspace,
+        created_by=owner,
+        updated_by=owner,
+    )
+    states = ("completed", "failed", "cancelled", "waiting_approval")
+    with Session(migrated_database) as session:
+        session.add_all([owner, workspace, workflow])
+        session.flush()
+        executions = [
+            WorkflowExecution(
+                workflow=workflow,
+                workspace_id=workspace.id,
+                original_task=state,
+                status="running",
+                created_by=owner,
+            )
+            for state in states
+        ]
+        session.add_all(executions)
+        session.flush()
+        for execution in executions:
+            session.add(
+                ExecutionUsage(
+                    execution_id=execution.id,
+                    workspace_id=workspace.id,
+                    user_id=owner.id,
+                    state="started",
+                    lease_id=uuid4(),
+                    lease_acquired_at=datetime.now(UTC),
+                    lease_expires_at=datetime.now(UTC) + timedelta(minutes=2),
+                )
+            )
+        session.commit()
+        for execution, terminal_state in zip(executions, states, strict=True):
+            finish_execution(session, execution.id, terminal_state)
+            finish_execution(session, execution.id, terminal_state)
+        for execution, terminal_state in zip(executions, states, strict=True):
+            usage = session.scalar(
+                select(ExecutionUsage).where(ExecutionUsage.execution_id == execution.id)
+            )
+            assert usage is not None
+            assert usage.state == terminal_state
+            assert usage.lease_id is usage.lease_acquired_at is usage.lease_expires_at is None
+            if terminal_state == "waiting_approval":
+                assert usage.completed_at is None
+                lease = reserve_start(
+                    session,
+                    execution_id=execution.id,
+                    workspace_id=workspace.id,
+                    user_id=owner.id,
+                    settings=Settings(_env_file=None, app_env="test"),
+                )
+                assert lease is not None
+                finish_execution(session, execution.id, "cancelled")
+                assert usage.state == "cancelled"
+                assert usage.lease_id is None
+
+        pending = [
+            WorkflowExecution(
+                workflow=workflow,
+                workspace_id=workspace.id,
+                original_task=f"concurrency-{index}",
+                status="pending",
+                created_by=owner,
+            )
+            for index in range(2)
+        ]
+        session.add_all(pending)
+        session.flush()
+        session.add_all(
+            [
+                ExecutionUsage(
+                    execution_id=execution.id,
+                    workspace_id=workspace.id,
+                    user_id=owner.id,
+                    state="attempted",
+                )
+                for execution in pending
+            ]
+        )
+        session.commit()
+        concurrency_settings = Settings(
+            _env_file=None,
+            app_env="test",
+            usage_workspace_concurrency_limit=1,
+            usage_user_concurrency_limit=1,
+        )
+        pending[0].status = "running"
+        session.commit()
+        lease = reserve_start(
+            session,
+            execution_id=pending[0].id,
+            workspace_id=workspace.id,
+            user_id=owner.id,
+            settings=concurrency_settings,
+        )
+        assert lease is not None
+        actual_commit = session.commit
+
+        def fail_commit() -> None:
+            raise RuntimeError("simulated transaction commit failure")
+
+        monkeypatch.setattr(session, "commit", fail_commit)
+        with pytest.raises(RuntimeError, match="simulated transaction"):
+            finish_execution(session, pending[0].id, "completed")
+        monkeypatch.setattr(session, "commit", actual_commit)
+        session.rollback()
+        with Session(migrated_database) as verification:
+            still_reserved = verification.scalar(
+                select(ExecutionUsage).where(ExecutionUsage.execution_id == pending[0].id)
+            )
+            still_running = verification.get(WorkflowExecution, pending[0].id)
+            assert still_reserved is not None and still_reserved.state == "started"
+            assert still_reserved.lease_id is not None
+            assert still_running is not None and still_running.status == "running"
+        with pytest.raises(UsageLimitExceeded, match="Execution usage limit"):
+            reserve_start(
+                session,
+                execution_id=pending[1].id,
+                workspace_id=workspace.id,
+                user_id=owner.id,
+                settings=concurrency_settings,
             )

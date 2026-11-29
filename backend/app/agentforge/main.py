@@ -21,6 +21,7 @@ from agentforge.api.routes.auth import router as auth_router
 from agentforge.api.routes.executions import router as executions_router
 from agentforge.api.routes.health import router as health_router
 from agentforge.api.routes.platform_admin import router as platform_admin_router
+from agentforge.api.routes.settings import router as settings_router
 from agentforge.api.routes.workflows import router as workflows_router
 from agentforge.config.settings import Settings
 from agentforge.database.engine import create_database_engine, create_session_factory
@@ -103,7 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=app_settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
     application.add_exception_handler(StarletteHTTPException, http_exception_handler)
@@ -112,6 +113,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(health_router, prefix="/api/v1")
     application.include_router(auth_router, prefix="/api/v1")
     application.include_router(platform_admin_router, prefix="/api/v1")
+    application.include_router(settings_router, prefix="/api/v1")
     application.include_router(
         workflows_router,
         prefix="/api/v1",

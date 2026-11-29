@@ -7,11 +7,18 @@ from uuid import UUID, uuid4
 from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from agentforge.api.services.usage import (
+    DuplicateExecutionRequest,
+    UsageLimitExceeded,
+    record_attempt,
+)
+from agentforge.config.settings import Settings
 from agentforge.domain.models import (
     ApprovalRequest,
     ExecutionEvent,
     ExecutionStep,
     WorkflowExecution,
+    WorkflowPreparationRequest,
     Workspace,
 )
 from agentforge.domain.models.workflow import Workflow
@@ -88,6 +95,11 @@ class ExecutionRepository:
         workspace_id: UUID | None = None,
         created_by_user_id: UUID | None = None,
         actor_user_id: UUID | None = None,
+        usage_settings: Settings | None = None,
+        usage_provider: str | None = None,
+        usage_user_id: UUID | None = None,
+        idempotency_key_hash: str | None = None,
+        preparation_request: WorkflowPreparationRequest | None = None,
     ) -> None:
         """Atomically insert an execution, its initial steps, and its creation event."""
         try:
@@ -124,6 +136,20 @@ class ExecutionRepository:
             )
             self._session.add(record)
             self._session.flush()
+            if preparation_request is not None:
+                preparation_request.workflow_id = workflow_id
+                preparation_request.execution_id = snapshot.execution_id
+                self._session.add(preparation_request)
+            if usage_settings is not None:
+                record_attempt(
+                    self._session,
+                    execution_id=snapshot.execution_id,
+                    workspace_id=workflow.workspace_id,
+                    user_id=usage_user_id,
+                    settings=usage_settings,
+                    provider=usage_provider,
+                    idempotency_key_hash=idempotency_key_hash,
+                )
             self._session.add_all(
                 [
                     ExecutionStep(
@@ -144,6 +170,12 @@ class ExecutionRepository:
             )
             self._session.commit()
         except ExecutionPersistenceError:
+            self._session.rollback()
+            raise
+        except DuplicateExecutionRequest:
+            self._session.rollback()
+            raise
+        except UsageLimitExceeded:
             self._session.rollback()
             raise
         except Exception as exc:

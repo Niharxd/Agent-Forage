@@ -9,6 +9,12 @@ from agentforge.domain.models.execution import (
     WorkflowExecution,
 )
 from agentforge.domain.models.platform_admin_audit import PlatformAdminAudit
+from agentforge.domain.models.usage import (
+    CredentialRateLimit,
+    ExecutionUsage,
+    ProviderCredential,
+    WorkflowPreparationRequest,
+)
 from agentforge.domain.models.user import User
 from agentforge.domain.models.user_session import UserSession
 from agentforge.domain.models.workflow import Workflow
@@ -19,10 +25,14 @@ __all__ = [
     "Base",
     "ExecutionEvent",
     "ExecutionStep",
+    "ExecutionUsage",
+    "CredentialRateLimit",
     "ToolExecutionRecord",
     "User",
     "UserSession",
     "PlatformAdminAudit",
+    "ProviderCredential",
+    "WorkflowPreparationRequest",
     "Workspace",
     "WorkspaceMembership",
     "Workflow",

@@ -101,7 +101,7 @@ export default function App() {
             <Route path="/tools" element={identity.kind === "operator" ? <ToolsPage /> : <Navigate to="/" replace />} />
             <Route path="/platform-admin" element={identity.kind === "operator" ? <PlatformAdminPage /> : <Navigate to="/" replace />} />
             <Route path="/executions" element={<ExecutionsPage canDecideApprovals={identity.kind === "operator" || identity.workspaceRole === "owner" || identity.workspaceRole === "admin"} />} />
-            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/settings" element={<SettingsPage canManageCredentials={canManageWorkflows} />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
         </Routes>

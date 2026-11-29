@@ -17,11 +17,17 @@ def upgrade() -> None:
         "platform_admin_audit",
         sa.Column("id", sa.Uuid(), server_default=sa.text("gen_random_uuid()"), nullable=False),
         sa.Column("actor_user_id", sa.Uuid(), nullable=True),
-        sa.Column("actor_type", sa.String(20), server_default=sa.text("'operator'"), nullable=False),
+        sa.Column(
+            "actor_type", sa.String(20), server_default=sa.text("'operator'"), nullable=False
+        ),
         sa.Column("action", sa.String(40), nullable=False),
         sa.Column("target_user_id", sa.Uuid(), nullable=False),
-        sa.Column("details", postgresql.JSONB(), server_default=sa.text("'{}'::jsonb"), nullable=False),
-        sa.Column("occurred_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+        sa.Column(
+            "details", postgresql.JSONB(), server_default=sa.text("'{}'::jsonb"), nullable=False
+        ),
+        sa.Column(
+            "occurred_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False
+        ),
         sa.ForeignKeyConstraint(["actor_user_id"], ["users.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
     )

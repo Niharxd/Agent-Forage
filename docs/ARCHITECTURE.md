@@ -547,3 +547,78 @@ terminal snapshots first. The configured history capacity evicts the oldest
 terminal snapshot. No API endpoints, database persistence/migrations,
 distributed workers, retries, or restart recovery are added in this
 milestone. Active work and history are lost when the process exits.
+
+## Day 9 usage controls and provider credentials
+
+`execution_usage` records one execution attempt per persisted execution, its
+workspace and initiating public user, lifecycle state, provider, timestamps,
+and nullable provider token counts. Token counts remain `NULL` because the
+current structured-output adapter does not expose reliable usage values.
+Usage is reported over a rolling 30-day window. Configurable defaults are 100
+executions per user, 1,000 per workspace, and concurrency caps of 2 per user
+and 10 per workspace (`USAGE_USER_EXECUTION_LIMIT`,
+`USAGE_WORKSPACE_EXECUTION_LIMIT`, `USAGE_USER_CONCURRENCY_LIMIT`, and
+`USAGE_WORKSPACE_CONCURRENCY_LIMIT`). PostgreSQL row locks on user and
+workspace records serialize checks. Execution attempts and quota rows commit
+with execution creation; concurrency reservations commit before dispatch and
+are released on observed terminal states or while waiting for approval.
+
+`POST /api/v1/workflows/{workflow_id}/executions` accepts an optional
+`Idempotency-Key` header (8 to 128 characters). Keys are hashed with the
+workflow ID and workspace before persistence; a retry with the same key
+returns the original execution and does not consume another attempt. Clients
+should reuse the same key when retrying a create request. `/workflows/prepare`
+also accepts an optional key, scoped by authenticated actor and workspace. It
+stores a request hash and resulting workflow/execution IDs under a PostgreSQL
+unique constraint. Same-payload retries return that result; a changed payload
+returns 409. The workspace quota lock is held while planning and persisting so
+concurrent requests with the same key cannot both invoke planning; this also
+serializes other prepares in that workspace for the duration of planning.
+
+`GET /api/v1/usage` reports the caller's workspace and (for public users) user
+usage. `GET /api/v1/provider-credentials` reports only supported provider IDs,
+configuration status, and timestamps. `PUT` and `DELETE
+/api/v1/provider-credentials/{provider}` require owner/admin or operator access;
+cookie writes require an exact configured Origin. The only supported provider
+ID is `openai`.
+
+Credential values are encrypted with AES-256-GCM, random 96-bit nonces, and
+AAD containing the workspace UUID and provider ID. `CREDENTIAL_ENCRYPTION_KEY`
+must be a base64url-encoded 32-byte key. Generate one with
+`python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"`.
+Store it in a secret manager or protected environment configuration, separate
+from PostgreSQL and backups. Missing, malformed, or wrong keys fail closed.
+There is no online key rotation: decrypt and re-encrypt every credential with
+a controlled offline utility and backup, or delete and re-enter credentials
+under a new key. Losing the key makes stored credentials unusable.
+
+When a workspace OpenAI credential exists, `/workflows/prepare` decrypts it
+for that request and creates a request-local provider adapter. It is not
+copied into execution/workflow records or API responses. The existing global
+`OPENAI_API_KEY` path remains for deployments that use provider mode OpenAI
+without a workspace credential; mock providers remain the default.
+
+Concurrency accounting is PostgreSQL-backed, but the execution engine remains
+process-local and synchronous. A started usage reservation receives a unique
+lease ID, acquisition timestamp, and database-timed expiry.
+`POST /api/v1/executions/{id}/recover-expired` is an
+explicit owner/admin/operator action: it refuses a lease that has not expired
+and refuses any execution still present in the current process's engine. Once
+the process has restarted and the lease is expired, recovery locks the usage
+and execution rows, marks a nonterminal execution failed with an ambiguous
+outcome reason, clears the reservation once, and appends an immutable audit
+event. It never infers success from expiry. Completed, failed, cancelled, and
+approval-waiting states are not released twice. Approval waiting releases the
+concurrency slot; approval resumes by acquiring a new lease.
+
+This conservative policy does not provide a background reaper or automatic
+recovery. A dead process's reservation continues counting against concurrency
+until an authorized operator invokes recovery after restart. The single-process
+deployment assumption is material: with multiple independent API processes,
+the local engine check cannot see work held in another process, so dispatch
+must remain single-process until a shared worker/lease-owner protocol exists.
+An external side effect may have completed before a crash; recovery records
+that uncertainty as failed and requires review. Login throttling also remains
+process-local (`api.auth.login_attempts`) and is not distributed. Credential
+write endpoints use a PostgreSQL-backed limit of 10 mutations per actor per
+minute; expired rate rows are overwritten on the next request.

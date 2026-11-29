@@ -106,6 +106,28 @@ The Day 9 tool registry intentionally excludes arbitrary shell execution, filesy
 - Exactly-once behavior for external side effects is not generally achievable; ambiguous outcomes need human resolution.
 - Multi-tenant isolation, enterprise identity, advanced audit integrity, and public-internet threat coverage are deferred and must be designed before those deployment modes.
 
+### Day 9 usage and credential residuals
+
+Workspace credentials use AES-256-GCM with workspace/provider associated data;
+the encryption key is a separately supplied base64url 32-byte secret. The
+service fails credential writes and reads closed if the key is missing or
+invalid. Key loss makes stored credentials unusable, and key rotation requires
+controlled credential re-entry (or a separately reviewed offline
+decrypt/re-encrypt procedure). No plaintext key material is included in audit
+records, returned metadata, or provider errors.
+
+Execution creation and concurrency checks serialize on PostgreSQL user and
+workspace rows. Active reservations release on observed completion, failure,
+cancellation, or transition to approval wait. A process crash can leave a
+reservation in `started`; there is no lease/reaper. API dispatch itself still
+uses process-local engine memory and is not safe for multiple workers. Login
+attempt throttling and credential endpoint throttling are also process-local
+process-local, while credential write endpoints use a PostgreSQL-backed
+ten-mutations-per-minute limit per actor. Login throttling is not a distributed
+abuse-control guarantee.
+These constraints must be addressed before public beta. Provider token usage
+is null when the adapter does not return reliable input/output counts.
+
 ## Security review triggers
 
 Revisit this model before adding any real side-effect tool, browser automation, multi-user access, public exposure, file uploads, secrets retrieval, parallel workers, or a provider that receives sensitive data. Each trigger requires a concrete abuse-case review and tests for the changed boundary.

@@ -21,6 +21,12 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     openai_model: str = Field(default="gpt-4o-mini", min_length=1, max_length=100)
     openai_timeout_seconds: float = Field(default=30, gt=0, le=60)
+    credential_encryption_key: SecretStr | None = None
+    usage_user_execution_limit: int = Field(default=100, ge=1, le=100000)
+    usage_workspace_execution_limit: int = Field(default=1000, ge=1, le=1000000)
+    usage_user_concurrency_limit: int = Field(default=2, ge=1, le=100)
+    usage_workspace_concurrency_limit: int = Field(default=10, ge=1, le=1000)
+    execution_lease_seconds: int = Field(default=120, ge=30, le=900)
     api_access_token: SecretStr | None = None
     session_signing_secret: SecretStr | None = None
     operator_session_ttl_seconds: int = Field(default=1800, ge=300, le=86400)

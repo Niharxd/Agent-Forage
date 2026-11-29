@@ -1,15 +1,18 @@
 """Workflow definition validation and persistence endpoints."""
 
+import hashlib
+import json
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from agentforge.agents.openai_planner import OpenAIPlannerAgent
 from agentforge.api.dependencies import (
     WorkflowAccess,
     get_workflow_engine,
-    get_workflow_orchestrator,
     require_workflow_access,
     require_workflow_management_access,
 )
@@ -25,6 +28,14 @@ from agentforge.api.schemas import (
     WorkflowValidationIssueResponse,
     WorkflowValidationResponse,
 )
+from agentforge.api.services.credentials import CredentialConfigurationError, decrypt_credential
+from agentforge.api.services.executions import ExecutionRepository
+from agentforge.api.services.usage import (
+    PreparationIdempotencyConflict,
+    UsageLimitExceeded,
+    check_execution_quota,
+    claim_preparation_request,
+)
 from agentforge.api.services.workflows import (
     WorkflowVersionConflict,
     create_planned_workflow_execution,
@@ -36,8 +47,10 @@ from agentforge.api.services.workflows import (
     validate_request_schema,
 )
 from agentforge.database.dependencies import get_db_session
+from agentforge.domain.models import ProviderCredential
 from agentforge.domain.workflows.models import WorkflowDefinition, WorkflowExecutionSnapshot
 from agentforge.domain.workflows.validation import WorkflowValidationError
+from agentforge.providers.openai import OpenAIChatCompletionsProvider
 from agentforge.workflow.engine import WorkflowEngine
 from agentforge.workflow.orchestrator import WorkflowOrchestrationError, WorkflowOrchestrator
 
@@ -93,11 +106,95 @@ def validate_workflow(
 )
 def prepare_workflow(
     body: WorkflowPrepareRequest,
+    request: Request,
     session: Annotated[Session, Depends(get_db_session)],
-    orchestrator: Annotated[WorkflowOrchestrator, Depends(get_workflow_orchestrator)],
+    engine: Annotated[WorkflowEngine, Depends(get_workflow_engine)],
     access: Annotated[WorkflowAccess, Depends(require_workflow_access)],
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key", min_length=8, max_length=128)
+    ] = None,
 ) -> WorkflowPrepareResponse:
     """Plan a task, persist its validated workflow, and leave it pending for review."""
+    # A workspace key is resolved only inside this request and is never attached to
+    # workflow data, execution records, or a global provider instance.
+    orchestrator = WorkflowOrchestrator(engine=engine)
+    preparation_claim = None
+    if idempotency_key is not None and session is not None:
+        actor_id = access.user_id or UUID(int=0)
+        key_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        request_hash = hashlib.sha256(
+            json.dumps(
+                {"task_description": body.task_description},
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        try:
+            preparation_claim = claim_preparation_request(
+                session,
+                workspace_id=access.workspace_id,
+                actor_id=actor_id,
+                key_hash=key_hash,
+                request_hash=request_hash,
+            )
+        except PreparationIdempotencyConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": {
+                        "code": "idempotency_key_conflict",
+                        "message": "Idempotency-Key was already used with a different request.",
+                        "details": [],
+                    }
+                },
+            ) from exc
+        if preparation_claim is not None and preparation_claim.id is not None:
+            workflow = get_workflow(
+                session, preparation_claim.workflow_id, workspace_id=access.workspace_id
+            )
+            try:
+                snapshot, definition = ExecutionRepository(session).get_execution_details(
+                    preparation_claim.execution_id, workspace_id=access.workspace_id
+                )
+            except Exception as exc:
+                session.rollback()
+                raise HTTPException(status_code=404, detail="Prepared result not found.") from exc
+            if workflow is None:
+                raise HTTPException(status_code=404, detail="Prepared workflow not found.")
+            return WorkflowPrepareResponse(
+                workflow=workflow, execution=execution_response(snapshot, definition)
+            )
+    credential = (
+        session.scalar(
+            select(ProviderCredential).where(
+                ProviderCredential.workspace_id == access.workspace_id,
+                ProviderCredential.provider == "openai",
+            )
+        )
+        if session is not None
+        else None
+    )
+    if credential is not None:
+        try:
+            key = decrypt_credential(
+                request, access.workspace_id, "openai", credential.nonce, credential.ciphertext
+            )
+        except CredentialConfigurationError as exc:
+            raise HTTPException(
+                status_code=503, detail="Provider credentials are unavailable."
+            ) from exc
+        from pydantic import SecretStr
+
+        planner = OpenAIPlannerAgent(
+            OpenAIChatCompletionsProvider(
+                api_key=SecretStr(key),
+                model=request.app.state.settings.openai_model,
+                timeout_seconds=request.app.state.settings.openai_timeout_seconds,
+            )
+        )
+        orchestrator = WorkflowOrchestrator(engine=engine, planner=planner)
+
     persisted_workflow: WorkflowResponse | None = None
 
     def persist_prepared(
@@ -112,19 +209,52 @@ def prepare_workflow(
             original_task=body.task_description,
             workspace_id=access.workspace_id,
             user_id=access.user_id,
+            usage_settings=request.app.state.settings,
+            usage_provider=(
+                "openai"
+                if credential is not None or request.app.state.settings.provider_mode == "openai"
+                else "mock"
+            ),
+            usage_user_id=None if access.operator else access.user_id,
+            preparation_request=preparation_claim,
         )
 
     try:
+        check_execution_quota(
+            session,
+            workspace_id=access.workspace_id,
+            user_id=None if access.operator else access.user_id,
+            settings=request.app.state.settings,
+            commit=preparation_claim is None,
+        )
         prepared = orchestrator.prepare(
             body.task_description,
             on_prepared=persist_prepared,
         )
     except (WorkflowOrchestrationError, WorkflowValidationError) as exc:
+        if session is not None:
+            session.rollback()
         raise HTTPException(
             status_code=502,
             detail="The Planner could not prepare a valid workflow.",
         ) from exc
+    except UsageLimitExceeded as exc:
+        if session is not None:
+            session.rollback()
+        raise HTTPException(
+            status_code=429,
+            detail={
+                "error": {
+                    "code": "usage_limit_reached",
+                    "message": "Execution quota reached.",
+                    "details": [{"scope": exc.scope, "limit": exc.limit}],
+                }
+            },
+            headers={"Retry-After": "60"},
+        ) from exc
     except WorkflowVersionConflict as exc:
+        if session is not None:
+            session.rollback()
         raise HTTPException(
             status_code=409,
             detail={
