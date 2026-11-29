@@ -16,7 +16,7 @@ from agentforge.api.errors import (
     unhandled_exception_handler,
     validation_exception_handler,
 )
-from agentforge.api.middleware import RequestSizeLimitMiddleware
+from agentforge.api.middleware import RequestSizeLimitMiddleware, SecurityHeadersMiddleware
 from agentforge.api.routes.auth import router as auth_router
 from agentforge.api.routes.executions import router as executions_router
 from agentforge.api.routes.health import router as health_router
@@ -99,6 +99,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.add_middleware(
         RequestSizeLimitMiddleware,
         max_bytes=1_048_576,
+    )
+    application.add_middleware(
+        SecurityHeadersMiddleware,
+        production=app_settings.app_env.casefold() == "production",
     )
     application.add_middleware(
         CORSMiddleware,

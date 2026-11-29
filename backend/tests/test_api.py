@@ -23,6 +23,10 @@ def test_health_reports_liveness() -> None:
         "version": "v1",
         "checks": {"liveness": "ok"},
     }
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["cache-control"] == "no-store"
+    assert "default-src 'none'" in response.headers["content-security-policy"]
 
 
 def test_readiness_is_separate_from_liveness() -> None:
@@ -153,3 +157,25 @@ def test_cors_allows_only_configured_origins() -> None:
 
     assert allowed.headers["access-control-allow-origin"] == "https://dashboard.example"
     assert "access-control-allow-origin" not in denied.headers
+
+
+def test_production_security_headers_and_docs_compatibility() -> None:
+    from pydantic import SecretStr
+
+    application = create_app(
+        Settings(
+            _env_file=None,
+            app_env="production",
+            cors_origins=["https://dashboard.example"],
+            api_access_token=SecretStr("a" * 40),
+            session_signing_secret=SecretStr("s" * 40),
+        )
+    )
+    with TestClient(application) as client:
+        api = client.get("/api/v1/health")
+        docs = client.get("/docs")
+
+    assert api.headers["strict-transport-security"] == "max-age=31536000; includeSubDomains"
+    assert "content-security-policy" in api.headers
+    assert docs.status_code == 200
+    assert "content-security-policy" not in docs.headers

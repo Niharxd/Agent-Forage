@@ -80,7 +80,7 @@ have no public API mutation route.
 | Database tampering or deletion | False history, lost work, unauthorized disclosure | Least-privilege DB account; network isolation; backups and restore tests; append-only audit discipline at application level; encryption/retention policy determined for deployment. |
 | Resource exhaustion via large tasks, plans, loops, or slow provider calls | Service degradation/cost escalation | 10,000-character task limit, plan/step limits, one tool request per step, timeouts, retry/active-duration caps, provider budgets/rate limits, and a single worker in the MVP. |
 | Worker crash/replay during external action | Concurrent or duplicated side effects; misleading status | Durable execution claim, failed state with recovery-required reason for ambiguity, idempotency rules, transactionally persisted transitions; do not claim exactly-once effects. |
-| Dependency or container compromise | Code execution, credential theft, supply-chain risk | Pin/review dependencies and base images, scan in CI, minimal runtime privileges, no Docker socket exposure, controlled image provenance (deployment milestone). The frontend remains exposed to `GHSA-fc5q-39xc-vjpf` through Vite's transitive picomatch chain because no compatible patched release is currently available. |
+| Dependency or container compromise | Code execution, credential theft, supply-chain risk | Pin/review dependencies and base images, scan in CI, minimal runtime privileges, no Docker socket exposure, controlled image provenance (deployment milestone). The Day 10 frontend npm audit reports zero known vulnerabilities after the Vitest update; this is an audit snapshot, not a guarantee against future advisories. |
 
 ## Security requirements and checks
 
@@ -121,12 +121,30 @@ workspace rows. Active reservations release on observed completion, failure,
 cancellation, or transition to approval wait. A process crash can leave a
 reservation in `started`; there is no lease/reaper. API dispatch itself still
 uses process-local engine memory and is not safe for multiple workers. Login
-attempt throttling and credential endpoint throttling are also process-local
-process-local, while credential write endpoints use a PostgreSQL-backed
-ten-mutations-per-minute limit per actor. Login throttling is not a distributed
-abuse-control guarantee.
+attempt throttling remains process-local, while credential write endpoints
+use a PostgreSQL-backed ten-mutations-per-minute limit per actor. Login
+throttling is not a distributed abuse-control guarantee.
 These constraints must be addressed before public beta. Provider token usage
 is null when the adapter does not return reliable input/output counts.
+
+### Day 10 security verification
+
+The HTTP API adds `X-Content-Type-Options: nosniff`,
+`Referrer-Policy: no-referrer`, and `Cache-Control: no-store` to responses.
+JSON API responses also receive a restrictive CSP because they are not HTML
+documents. Production responses receive HSTS. FastAPI's interactive docs are
+not given the JSON CSP so Swagger remains functional. The frontend hosting
+layer must set its own CSP and HSTS when it serves the HTML application; this
+API does not serve the built frontend.
+
+The Day 10 regression suite exercised HTTP routes and disposable test
+PostgreSQL. Existing database tests cover two-user workspace isolation,
+forged workspace fields, workflow and execution access, approval policy,
+usage concurrency, idempotency, encrypted credential storage, and lease
+recovery. These checks validate the current single API process assumptions;
+they do not establish multi-process execution or distributed login throttling.
+See `docs/SECURITY_AUDIT_DAY10.md` for the route coverage matrix, commands,
+results, limitations, and remaining beta blockers.
 
 ## Security review triggers
 
